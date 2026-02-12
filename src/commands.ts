@@ -1,4 +1,7 @@
 import { SlashCommandBuilder } from 'discord.js';
+import { listMainCharacterChoices } from './character-presets';
+
+const mainCharacterChoices = listMainCharacterChoices();
 
 const commandBuilders = [
   new SlashCommandBuilder()
@@ -25,8 +28,41 @@ const commandBuilders = [
         .setDescription('返信を自分だけに表示する (エフェメラル)')
     ),
   new SlashCommandBuilder()
+    .setName('reply')
+    .setDescription('指定メッセージに対してGPTで返信を作成します')
+    .addStringOption((option) =>
+      option
+        .setName('message_id')
+        .setDescription('返信先メッセージのID（同じチャンネル内）')
+        .setRequired(true)
+    )
+    .addStringOption((option) =>
+      option
+        .setName('instruction')
+        .setDescription('返信時の追加指示（任意）')
+        .setMaxLength(500)
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('new_session')
+        .setDescription('過去の履歴を破棄して新しい会話として送信する')
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('private')
+        .setDescription('コマンド結果を自分だけに表示する (エフェメラル)')
+    ),
+  new SlashCommandBuilder()
+    .setName('regen')
+    .setDescription('直前の /reply を同じ条件で再生成します')
+    .addBooleanOption((option) =>
+      option
+        .setName('private')
+        .setDescription('結果を自分だけに表示する（省略時は前回の /reply 設定）')
+    ),
+  new SlashCommandBuilder()
     .setName('image')
-    .setDescription('画像を生成します（画像モデルが別途必要）')
+    .setDescription('SDXLで画像を生成します')
     .addStringOption((option) =>
       option
         .setName('prompt')
@@ -85,7 +121,27 @@ const commandBuilders = [
     .addBooleanOption((option) =>
       option
         .setName('reset_history')
-        .setDescription('変更後に会話履歴をクリアする')
+        .setDescription('変更後に会話履歴をクリアする（省略時はON）')
+    ),
+  new SlashCommandBuilder()
+    .setName('setcharacter')
+    .setDescription('主要キャラクターの口調プリセットを適用します')
+    .addStringOption((option) =>
+      option
+        .setName('character')
+        .setDescription('適用するキャラクター')
+        .setRequired(true)
+        .addChoices(...mainCharacterChoices)
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('private')
+        .setDescription('結果を自分だけに表示する (エフェメラル)')
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('reset_history')
+        .setDescription('変更後に会話履歴をクリアする（省略時はON）')
     )
 ];
 

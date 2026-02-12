@@ -22,16 +22,17 @@ export class OllamaCompatibleClient implements ModelClient {
   async generateReply(messages: readonly ChatMessage[]): Promise<string> {
     const abortController = new AbortController();
     const timeout = setTimeout(() => abortController.abort(), this.options.timeoutMs);
+    const requestBody = encodeJsonUtf8({
+      model: this.options.modelName,
+      messages,
+      stream: false
+    });
 
     try {
       const response = await fetch(this.options.endpoint, {
         method: 'POST',
         headers: this.buildHeaders(),
-        body: JSON.stringify({
-          model: this.options.modelName,
-          messages,
-          stream: false
-        }),
+        body: requestBody,
         signal: abortController.signal
       });
 
@@ -60,16 +61,22 @@ export class OllamaCompatibleClient implements ModelClient {
   }
 
   private buildHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json'
-    };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json; charset=utf-8'
+  };
 
-    if (this.options.apiKey) {
-      headers.Authorization = `Bearer ${this.options.apiKey}`;
-    }
-
-    return headers;
+  if (this.options.apiKey) {
+    headers.Authorization = `Bearer ${this.options.apiKey}`;
   }
+
+  return headers;
+}
+
+}
+
+function encodeJsonUtf8(value: unknown): Blob {
+  const encoded = new TextEncoder().encode(JSON.stringify(value));
+  return new Blob([encoded], { type: 'application/json; charset=utf-8' });
 }
 
 function extractAssistantText(payload: unknown): string | undefined {

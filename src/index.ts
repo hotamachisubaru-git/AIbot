@@ -1,10 +1,13 @@
-import { AttachmentBuilder, ChatInputCommandInteraction, Client, Events, GatewayIntentBits } from 'discord.js';
+import { AttachmentBuilder, ChatInputCommandInteraction, Client, Events, GatewayIntentBits, Message } from 'discord.js';
 import dotenv from 'dotenv';
+import { getCharacterQuickReply, getMainCharacterPreset } from './character-presets';
+import { CharacterStore } from './character-store';
 import { BotConfig, loadConfig } from './config';
 import { ConversationStore } from './conversation-store';
-import { OpenAICompatibleImageClient } from './image-client';
+import { SdxlImageClient } from './image-client';
 import { ChatMessage, OllamaCompatibleClient } from './model-client';
 import { PromptStore } from './prompt-store';
+import { ReplyStateStore } from './reply-state-store';
 
 dotenv.config();
 
@@ -19,6 +22,8 @@ try {
 
 const conversationStore = new ConversationStore(Math.max(2, config.maxHistoryTurns * 2));
 const promptStore = new PromptStore(config.systemPrompt);
+const characterStore = new CharacterStore();
+const replyStateStore = new ReplyStateStore();
 const modelClient = new OllamaCompatibleClient({
   endpoint: config.modelEndpoint,
   modelName: config.modelName,
@@ -26,12 +31,16 @@ const modelClient = new OllamaCompatibleClient({
   timeoutMs: config.modelTimeoutMs
 });
 const imageClient =
-  config.imageEndpoint && config.imageModel
-    ? new OpenAICompatibleImageClient({
+  config.imageEndpoint
+    ? new SdxlImageClient({
         endpoint: config.imageEndpoint,
         modelName: config.imageModel,
         apiKey: config.imageApiKey,
-        timeoutMs: config.imageTimeoutMs
+        timeoutMs: config.imageTimeoutMs,
+        steps: config.imageSteps,
+        cfgScale: config.imageCfgScale,
+        samplerName: config.imageSamplerName,
+        negativePrompt: config.imageNegativePrompt
       })
     : undefined;
 
@@ -68,8 +77,23 @@ client.on(Events.InteractionCreate, async (interaction) => {
     return;
   }
 
+  if (interaction.commandName === 'setcharacter') {
+    await handleSetCharacterCommand(interaction);
+    return;
+  }
+
   if (interaction.commandName === 'chat') {
     await handleChatCommand(interaction);
+    return;
+  }
+
+  if (interaction.commandName === 'reply') {
+    await handleReplyCommand(interaction);
+    return;
+  }
+
+  if (interaction.commandName === 'regen') {
+    await handleRegenCommand(interaction);
     return;
   }
 
@@ -100,11 +124,20 @@ async function handleChatCommand(interaction: ChatInputCommandInteraction): Prom
       if (startNewSession) {
         conversationStore.reset(conversationKey);
       }
+      replyStateStore.clear(conversationKey);
+
+      const selectedCharacterId = characterStore.getCharacter(conversationKey);
+      const quickReply = getCharacterQuickReply(selectedCharacterId, userMessage);
+      if (quickReply) {
+        conversationStore.appendTurn(conversationKey, userMessage, quickReply);
+        await replyInChunks(interaction, quickReply, isPrivate);
+        return;
+      }
 
       const currentPrompt = promptStore.getPrompt(conversationKey);
       const history = conversationStore.getHistory(conversationKey);
       const payload: ChatMessage[] = [
-        { role: 'system', content: currentPrompt },
+        { role: 'system', content: buildEffectiveSystemPrompt(currentPrompt) },
         ...history,
         { role: 'user', content: userMessage }
       ];
@@ -119,6 +152,175 @@ async function handleChatCommand(interaction: ChatInputCommandInteraction): Prom
     console.error('[チャット] 失敗:', error);
     await interaction.editReply(
       'モデル応答の取得に失敗しました。`MODEL_ENDPOINT` / `MODEL_NAME` / `MODEL_API_KEY` を確認してください。'
+    );
+  }
+}
+
+const STALE_REPLY_STATE_ERROR = 'STALE_REPLY_STATE';
+
+async function handleReplyCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+  const messageId = interaction.options.getString('message_id', true).trim();
+  const instruction = interaction.options.getString('instruction')?.trim();
+  const startNewSession = interaction.options.getBoolean('new_session') ?? false;
+  const isPrivate = interaction.options.getBoolean('private') ?? false;
+
+  if (!isSnowflake(messageId)) {
+    await interaction.reply({
+      content: '`message_id` は Discord メッセージ ID (数値) を指定してください。',
+      ephemeral: true
+    });
+    return;
+  }
+
+  const channel = interaction.channel;
+  if (!channel || !channel.isTextBased() || !('messages' in channel)) {
+    await interaction.reply({
+      content: 'このチャンネルでは `/reply` を使用できません。',
+      ephemeral: true
+    });
+    return;
+  }
+
+  await interaction.deferReply({ ephemeral: isPrivate });
+
+  let targetMessage: Message;
+  try {
+    targetMessage = await channel.messages.fetch(messageId);
+  } catch (error) {
+    console.error('[返信] メッセージ取得失敗:', error);
+    await interaction.editReply('指定した `message_id` のメッセージを取得できませんでした。');
+    return;
+  }
+
+  const targetContent = extractReplyTargetContent(targetMessage);
+  if (!targetContent) {
+    await interaction.editReply('返信先メッセージの内容を読み取れませんでした。');
+    return;
+  }
+
+  const conversationKey = buildConversationKey(interaction);
+  const userMessage = buildReplyUserMessage(targetMessage, targetContent, instruction);
+  const quickReplyInput = instruction ? `${targetContent}\n${instruction}` : targetContent;
+  let generatedReply = '';
+
+  try {
+    await conversationStore.runExclusive(conversationKey, async () => {
+      if (startNewSession) {
+        conversationStore.reset(conversationKey);
+      }
+
+      generatedReply = await generateReplyForConversation(conversationKey, userMessage, quickReplyInput);
+      conversationStore.appendTurn(conversationKey, userMessage, generatedReply);
+      replyStateStore.setState(conversationKey, {
+        targetMessageId: targetMessage.id,
+        userMessage,
+        quickReplyInput,
+        lastAssistantMessage: generatedReply,
+        isPrivate
+      });
+    });
+
+    const normalizedReply = limitText(generatedReply, config.maxResponseChars);
+    if (isPrivate) {
+      await replyInChunks(interaction, normalizedReply, true);
+      return;
+    }
+
+    const postedMessage = await replyToMessageInChunks(targetMessage, normalizedReply);
+    await interaction.editReply(`返信しました: ${postedMessage.url}`);
+  } catch (error) {
+    console.error('[返信] 失敗:', error);
+    await interaction.editReply(
+      '返信の作成に失敗しました。`MODEL_ENDPOINT` / `MODEL_NAME` / `MODEL_API_KEY` とチャンネル権限を確認してください。'
+    );
+  }
+}
+
+async function handleRegenCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+  const conversationKey = buildConversationKey(interaction);
+  const savedState = replyStateStore.getState(conversationKey);
+  if (!savedState) {
+    await interaction.reply({
+      content: '再生成できる返信がありません。先に `/reply` を実行してください。',
+      ephemeral: true
+    });
+    return;
+  }
+
+  const channel = interaction.channel;
+  if (!channel || !channel.isTextBased() || !('messages' in channel)) {
+    await interaction.reply({
+      content: 'このチャンネルでは `/regen` を使用できません。',
+      ephemeral: true
+    });
+    return;
+  }
+
+  const isPrivate = interaction.options.getBoolean('private') ?? savedState.isPrivate;
+  await interaction.deferReply({ ephemeral: isPrivate });
+
+  let targetMessage: Message;
+  try {
+    targetMessage = await channel.messages.fetch(savedState.targetMessageId);
+  } catch (error) {
+    console.error('[再生成] メッセージ取得失敗:', error);
+    replyStateStore.clear(conversationKey);
+    await interaction.editReply('前回の返信先メッセージを取得できませんでした。もう一度 `/reply` を実行してください。');
+    return;
+  }
+
+  let regeneratedReply = '';
+
+  try {
+    await conversationStore.runExclusive(conversationKey, async () => {
+      const latestState = replyStateStore.getState(conversationKey);
+      if (!latestState) {
+        throw new Error(STALE_REPLY_STATE_ERROR);
+      }
+
+      const lastTurn = conversationStore.getLastTurn(conversationKey);
+      const canReplaceLastTurn =
+        lastTurn &&
+        lastTurn.userMessage === latestState.userMessage &&
+        lastTurn.assistantMessage === latestState.lastAssistantMessage;
+
+      if (!canReplaceLastTurn) {
+        throw new Error(STALE_REPLY_STATE_ERROR);
+      }
+
+      conversationStore.removeLastTurn(conversationKey);
+      regeneratedReply = await generateReplyForConversation(
+        conversationKey,
+        latestState.userMessage,
+        latestState.quickReplyInput
+      );
+      conversationStore.appendTurn(conversationKey, latestState.userMessage, regeneratedReply);
+      replyStateStore.setState(conversationKey, {
+        ...latestState,
+        lastAssistantMessage: regeneratedReply,
+        isPrivate
+      });
+    });
+
+    const normalizedReply = limitText(regeneratedReply, config.maxResponseChars);
+    if (isPrivate) {
+      await replyInChunks(interaction, normalizedReply, true);
+      return;
+    }
+
+    const postedMessage = await replyToMessageInChunks(targetMessage, normalizedReply);
+    await interaction.editReply(`再生成して返信しました: ${postedMessage.url}`);
+  } catch (error) {
+    if (isStaleReplyStateError(error)) {
+      await interaction.editReply(
+        '前回の `/reply` 以降に会話が進んだため再生成できません。返信対象を指定して `/reply` をやり直してください。'
+      );
+      return;
+    }
+
+    console.error('[再生成] 失敗:', error);
+    await interaction.editReply(
+      '返信の再生成に失敗しました。`MODEL_ENDPOINT` / `MODEL_NAME` / `MODEL_API_KEY` とチャンネル権限を確認してください。'
     );
   }
 }
@@ -139,7 +341,7 @@ async function handleImageCommand(interaction: ChatInputCommandInteraction): Pro
 
   if (!imageClient) {
     await interaction.reply({
-      content: '画像生成は未設定です。`IMAGE_ENDPOINT` と `IMAGE_MODEL` を設定してください。',
+      content: '画像生成は未設定です。`IMAGE_ENDPOINT` を設定してください。',
       ephemeral: true
     });
     return;
@@ -166,7 +368,7 @@ async function handleImageCommand(interaction: ChatInputCommandInteraction): Pro
   } catch (error) {
     console.error('[画像生成] 失敗:', error);
     await interaction.editReply(
-      '画像生成に失敗しました。`IMAGE_ENDPOINT` / `IMAGE_MODEL` / `IMAGE_API_KEY` の設定を確認してください。'
+      '画像生成に失敗しました。`IMAGE_ENDPOINT` / `IMAGE_MODEL` / `IMAGE_API_KEY` / `IMAGE_STEPS` / `IMAGE_CFG_SCALE` / `IMAGE_SAMPLER_NAME` の設定を確認してください。'
     );
   }
 }
@@ -177,6 +379,8 @@ async function handleResetCommand(interaction: ChatInputCommandInteraction): Pro
   await conversationStore.runExclusive(key, async () => {
     conversationStore.reset(key);
     promptStore.resetPrompt(key);
+    characterStore.resetCharacter(key);
+    replyStateStore.clear(key);
   });
 
   await interaction.reply({
@@ -205,7 +409,7 @@ async function handleHistoryCommand(interaction: ChatInputCommandInteraction): P
 
 async function handleSetPromptCommand(interaction: ChatInputCommandInteraction): Promise<void> {
   const isPrivate = interaction.options.getBoolean('private') ?? true;
-  const resetHistory = interaction.options.getBoolean('reset_history') ?? false;
+  const resetHistory = interaction.options.getBoolean('reset_history') ?? true;
   const prompt = interaction.options.getString('content', true).trim();
 
   if (prompt.length === 0) {
@@ -217,8 +421,12 @@ async function handleSetPromptCommand(interaction: ChatInputCommandInteraction):
   }
 
   const key = buildConversationKey(interaction);
+  let hadHistory = false;
   await conversationStore.runExclusive(key, async () => {
+    hadHistory = conversationStore.getHistory(key).length > 0;
     promptStore.setPrompt(key, prompt);
+    characterStore.resetCharacter(key);
+    replyStateStore.clear(key);
     if (resetHistory) {
       conversationStore.reset(key);
     }
@@ -233,8 +441,89 @@ async function handleSetPromptCommand(interaction: ChatInputCommandInteraction):
     '現在のプロンプト:',
     truncateForPromptView(prompt, 1600)
   ];
+  if (!resetHistory && hadHistory) {
+    summaryLines.push(
+      '',
+      '注意: 既存履歴の口調が引き継がれて、キャラ設定の反映が弱くなる場合があります。',
+      'キャラを切り替える時は `/setprompt reset_history:true` または `/chat new_session:true` を推奨します。'
+    );
+  }
 
   await replyInChunks(interaction, summaryLines.join('\n'), isPrivate);
+}
+
+async function handleSetCharacterCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+  const characterId = interaction.options.getString('character', true);
+  const isPrivate = interaction.options.getBoolean('private') ?? true;
+  const resetHistory = interaction.options.getBoolean('reset_history') ?? true;
+
+  const preset = getMainCharacterPreset(characterId);
+  if (!preset) {
+    await interaction.reply({
+      content: '指定されたキャラクターは未対応です。',
+      ephemeral: true
+    });
+    return;
+  }
+
+  const key = buildConversationKey(interaction);
+  let hadHistory = false;
+
+  await conversationStore.runExclusive(key, async () => {
+    hadHistory = conversationStore.getHistory(key).length > 0;
+    promptStore.setPrompt(key, preset.prompt);
+    characterStore.setCharacter(key, preset.id);
+    replyStateStore.clear(key);
+    if (resetHistory) {
+      conversationStore.reset(key);
+    }
+  });
+
+  await interaction.deferReply({ ephemeral: isPrivate });
+
+  const summaryLines = [
+    `キャラクターを「${preset.displayName}」に設定しました。`,
+    resetHistory ? '会話履歴もリセットしました。' : '会話履歴は維持されています。',
+    '',
+    '現在のプロンプト:',
+    truncateForPromptView(preset.prompt, 1600)
+  ];
+
+  if (!resetHistory && hadHistory) {
+    summaryLines.push(
+      '',
+      '注意: 既存履歴の口調が引き継がれて、キャラ設定の反映が弱くなる場合があります。',
+      'キャラを切り替える時は `/setcharacter reset_history:true` を推奨します。'
+    );
+  }
+
+  await replyInChunks(interaction, summaryLines.join('\n'), isPrivate);
+}
+
+async function generateReplyForConversation(
+  conversationKey: string,
+  userMessage: string,
+  quickReplyInput: string
+): Promise<string> {
+  const selectedCharacterId = characterStore.getCharacter(conversationKey);
+  const quickReply = getCharacterQuickReply(selectedCharacterId, quickReplyInput);
+  if (quickReply) {
+    return quickReply;
+  }
+
+  const currentPrompt = promptStore.getPrompt(conversationKey);
+  const history = conversationStore.getHistory(conversationKey);
+  const payload: ChatMessage[] = [
+    { role: 'system', content: buildEffectiveSystemPrompt(currentPrompt) },
+    ...history,
+    { role: 'user', content: userMessage }
+  ];
+
+  return modelClient.generateReply(payload);
+}
+
+function isStaleReplyStateError(error: unknown): boolean {
+  return error instanceof Error && error.message === STALE_REPLY_STATE_ERROR;
 }
 
 function buildConversationKey(interaction: ChatInputCommandInteraction): string {
@@ -258,6 +547,71 @@ async function replyInChunks(
       ephemeral: isPrivate
     });
   }
+}
+
+async function replyToMessageInChunks(targetMessage: Message, content: string): Promise<Message> {
+  const chunks = splitForDiscord(content);
+  let sentMessage = await targetMessage.reply({
+    content: chunks[0],
+    allowedMentions: { repliedUser: false }
+  });
+  const firstReply = sentMessage;
+
+  for (const chunk of chunks.slice(1)) {
+    sentMessage = await sentMessage.reply({
+      content: chunk,
+      allowedMentions: { repliedUser: false }
+    });
+  }
+
+  return firstReply;
+}
+
+function buildReplyUserMessage(targetMessage: Message, targetContent: string, instruction?: string): string {
+  const lines = [
+    '次の Discord メッセージに返信してください。',
+    `返信先ユーザー: ${targetMessage.author.username}`,
+    `返信先URL: ${targetMessage.url}`,
+    '返信先メッセージ:',
+    `"""${targetContent}"""`,
+    instruction && instruction.length > 0 ? `追加指示: ${instruction}` : undefined,
+    '出力は返信文のみ。前置きや解説は不要。'
+  ].filter((line): line is string => typeof line === 'string');
+
+  return lines.join('\n');
+}
+
+function extractReplyTargetContent(targetMessage: Message): string | undefined {
+  const segments: string[] = [];
+  const messageText = targetMessage.cleanContent.trim();
+  if (messageText.length > 0) {
+    segments.push(messageText);
+  }
+
+  if (targetMessage.attachments.size > 0) {
+    const attachmentSummary = [...targetMessage.attachments.values()]
+      .map((attachment) => attachment.name?.trim() || attachment.url)
+      .join(', ');
+    segments.push(`添付: ${attachmentSummary}`);
+  }
+
+  if (targetMessage.embeds.length > 0) {
+    const embedSummary = targetMessage.embeds
+      .map((embed) => [embed.title, embed.description].filter((value): value is string => typeof value === 'string'))
+      .map((values) => values.map((value) => value.trim()).filter((value) => value.length > 0).join(' - '))
+      .filter((value) => value.length > 0)
+      .join(' / ');
+    if (embedSummary.length > 0) {
+      segments.push(`埋め込み: ${singleLine(embedSummary, 300)}`);
+    }
+  }
+
+  const merged = segments.join('\n').trim();
+  return merged.length > 0 ? merged : undefined;
+}
+
+function isSnowflake(value: string): boolean {
+  return /^\d+$/.test(value);
 }
 
 function splitForDiscord(content: string, maxLength = 1900): string[] {
@@ -310,6 +664,20 @@ function limitText(text: string, maxChars: number): string {
   }
 
   return `${normalized.slice(0, maxChars)}\n\n[...省略: MAX_RESPONSE_CHARS を超過しました...]`;
+}
+
+function buildEffectiveSystemPrompt(prompt: string): string {
+  const trimmedPrompt = prompt.trim();
+  return [
+    'あなたはロールプレイ会話を行うAIアシスタントです。',
+    '以下の「キャラクター設定」を最優先で守って回答してください。',
+    '口調・語尾・性格・テンションを毎回一貫させてください。',
+    '説明的な回答でも、話し方は必ずキャラクター設定に合わせてください。',
+    '不明な情報は捏造せず、キャラクター口調のまま「分からない」と伝えてください。',
+    '',
+    'キャラクター設定:',
+    trimmedPrompt
+  ].join('\n');
 }
 
 function renderHistory(history: readonly ChatMessage[], turns: number, currentPrompt: string): string {
